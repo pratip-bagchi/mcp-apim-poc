@@ -8,7 +8,7 @@ sequenceDiagram
     actor User as User<br/>(Pratip Bagchi)
     participant Client as MCP Client<br/>(test-client.ps1)
     participant Entra as Microsoft Entra ID<br/>(tenant af578b08…)
-    participant MCP as MCP Server<br/>(mcpserver-mcp-poc:8080)
+    participant MCP as MCP Server<br/>(local: localhost:5080)
     participant APIM as APIM<br/>(apimmcppoc4352)
     participant Backend as Backend<br/>(backend-mcp-poc:8080)
 
@@ -68,5 +68,5 @@ sequenceDiagram
 - MCP Client app: `8f2f87f2-189f-4bc4-8410-dae861cc6ce6`
 - Scope: `access_mcp`
 - APIM gateway: `https://apimmcppoc4352.azure-api.net`
-- MCP Server: `http://mcpserver-mcp-poc.eastus.azurecontainer.io:8080`
+- MCP Server: `http://localhost:5080` (run locally via `start-mcp-local.ps1`)
 - Backend: `http://backend-mcp-poc.eastus.azurecontainer.io:8080`

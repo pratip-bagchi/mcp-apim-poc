@@ -31,13 +31,15 @@ The POC is fully deployed, working end-to-end, and the verified flow is captured
 
 ## What Was Accomplished
 
-- **Two Entra ID app registrations** (MCP Server resource, MCP Client public app) wired up with a custom scope `access_mcp` and admin-consented permissions.
-- **MCP Server** (.NET 8, ASP.NET Core) with JWT bearer validation, RFC 9728 `WWW-Authenticate` challenge, and downstream client-credentials acquisition via MSAL.
-- **Backend API** (.NET 8) returning a `Hello World` payload that echoes the user context received from APIM.
-- **APIM API + Policy** that validates the server token, enforces the `azp` claim equals the MCP Server app ID, and re-maps user-context headers before calling the backend over HTTP.
-- **Container deployments** of both services to Azure Container Instances, fronted by the existing APIM gateway.
-- **Test client** that performs full device-code login and exercises the entire chain.
-- **End-to-end sequence diagram** with the exact identifiers used in this deployment.
+- **Two Entra ID app registrations** — MCP Server resource and MCP Client public app — wired up with a custom delegated scope `access_mcp`, admin-consented permissions, and an additive client-credential entry (`local-dev`) so local development never collides with the deployed container's secret.
+- **MCP Server** (.NET 10, ASP.NET Core) using the official [`ModelContextProtocol.AspNetCore`](https://www.nuget.org/packages/ModelContextProtocol.AspNetCore) SDK at `/mcp`, with JWT bearer validation, RFC 9728 `WWW-Authenticate` challenge, MSAL `IConfidentialClientApplication` for downstream client-credentials acquisition, and a stateless streamable-HTTP transport.
+- **Backend API** (.NET 8 minimal API) returning a `Hello World` payload that echoes the user context received from APIM as headers — no token, no claims-based auth.
+- **APIM API + Policy** that validates the server token, enforces `azp == MCP Server app ID`, renames `x-user-sub → x-backend-user-sub` / `x-correlation-id → x-request-id`, and **deletes `Authorization`** before forwarding to the backend.
+- **Cloud deployment** of the Backend to Azure Container Instances (`backend-mcp-poc.eastus.azurecontainer.io`), fronted by APIM (`apimmcppoc4352.azure-api.net`). The MCP Server itself runs locally — the ACI deployment of the MCP Server has been retired.
+- **Local development workflow** — [`start-mcp-local.ps1`](start-mcp-local.ps1) / [`stop-mcp-local.ps1`](stop-mcp-local.ps1) run the MCP Server on `http://localhost:5080/mcp` against the deployed APIM + Backend, using a `local-dev` client secret added with `az ad app credential reset --append`.
+- **Test client** [`test-client.ps1`](test-client.ps1) that performs device-code login and exercises the entire chain; honors `$env:MCP_URL` (defaults to the local URL).
+- **MCP Inspector and VS Code Agent Mode integrations** for interactive debugging, both authenticating with the same user-delegated bearer token.
+- **End-to-end sequence diagram** ([SEQUENCE_DIAGRAM.md](SEQUENCE_DIAGRAM.md)) with the exact identifiers used in this deployment.
 
 ---
 
@@ -72,6 +74,95 @@ The same policy contains:
 Even if a token leaked through, the backend never receives an `Authorization` header. It only sees the safe, explicit context headers `x-backend-user-sub` and `x-request-id`.
 
 These three layers map directly to the spec's normative decisions **SD-1**, **SD-2**, and **SD-3** in [spec.md](spec.md).
+
+---
+
+## MCP Wire Protocol (JSON-RPC 2.0 via the official C# SDK)
+
+The MCP Server speaks the real **MCP JSON-RPC 2.0** protocol over HTTP using the [official ModelContextProtocol C# SDK](https://github.com/modelcontextprotocol/csharp-sdk) ([NuGet: `ModelContextProtocol.AspNetCore`](https://www.nuget.org/packages/ModelContextProtocol.AspNetCore)). The SDK handles `initialize`, `tools/list`, `tools/call`, capability negotiation, and the streamable HTTP transport — we only register tools and protect the endpoint.
+
+### Server registration ([McpServer/Program.cs](McpServer/Program.cs))
+
+```csharp
+builder.Services
+    .AddMcpServer()
+    .WithHttpTransport(opts => opts.Stateless = true)   // each JSON-RPC request is independent
+    .WithToolsFromAssembly();                           // discovers [McpServerToolType] classes
+
+// ... auth pipeline ...
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Mounts the JSON-RPC endpoint and requires a valid bearer token
+app.MapMcp("/mcp").RequireAuthorization();
+```
+
+### Tool definition ([McpServer/Tools/HelloTool.cs](McpServer/Tools/HelloTool.cs))
+
+```csharp
+[McpServerToolType]
+public class HelloTool
+{
+    // ctor injects IHttpContextAccessor, IConfidentialClientApplication,
+    // IHttpClientFactory, IConfiguration, ILogger<HelloTool>
+
+    [McpServerTool(Name = "hello"),
+     Description("Returns Hello World from the backend with the caller's user context.")]
+    public async Task<string> HelloAsync(CancellationToken ct = default)
+    {
+        // 1. Read claims the JWT bearer middleware already validated
+        var user    = _httpContextAccessor.HttpContext!.User;
+        var userOid = user.FindFirstValue("oid") ?? ...;
+
+        // 2. Acquire a NEW server-credential token (no passthrough)
+        var apimToken = await _cca.AcquireTokenForClient(new[] { apimScope }).ExecuteAsync(ct);
+
+        // 3. Call APIM with the new bearer + explicit user context headers
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{apimGatewayUrl}/api/hello");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apimToken.AccessToken);
+        req.Headers.Add("x-user-sub",       userOid);
+        req.Headers.Add("x-correlation-id", Guid.NewGuid().ToString());
+        // ...
+    }
+}
+```
+
+### What an MCP request looks like on the wire
+
+The client sends a standard JSON-RPC envelope to `POST /mcp`:
+
+```jsonc
+// Request
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": { "name": "hello", "arguments": {} }
+}
+
+// Response
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "content": [
+      { "type": "text",
+        "text": "{\"message\":\"Hello World\",\"userSub\":\"3c6c400f-...\",\"requestId\":\"...\"}" }
+    ]
+  }
+}
+```
+
+Discovery (`tools/list`) is handled automatically by the SDK from the `[McpServerTool]` attribute — there is no hand-written switch on `method`.
+
+### Auth + JSON-RPC together
+
+The pipeline order matters: `UseAuthentication` / `UseAuthorization` run **before** `MapMcp("/mcp").RequireAuthorization()`. That means:
+
+- A request with no/invalid token never reaches the SDK — it gets a 401 with the RFC 9728 `WWW-Authenticate` discovery header.
+- A valid token populates `HttpContext.User`, which the tool reads via `IHttpContextAccessor` to extract `oid` for downstream context propagation.
+
+The PowerShell test client ([test-client.ps1](test-client.ps1)) exercises this end-to-end: it acquires a user token via device-code flow, calls `tools/list` to verify the tool is discoverable, then calls `tools/call` with `name=hello`.
 
 ---
 
@@ -223,24 +314,30 @@ This is exactly how passthrough is prevented: the user's bearer token never leav
 
 ## Architecture
 
+The MCP Server runs **locally** on the developer workstation. The Backend and APIM are still deployed in Azure (resource group `el-apim-poc`):
+
+- **MCP Server (local):** `dotnet run` process at `http://localhost:5080/mcp`, secret = `local-dev` entry on the MCP Server Entra app.
+- **APIM (cloud):** `apimmcppoc4352.azure-api.net` — validates the server token, rewrites headers, deletes `Authorization`.
+- **Backend (cloud):** `backend-mcp-poc.eastus.azurecontainer.io` (ACI) — reads only the trusted `x-backend-user-sub` / `x-request-id` headers.
+
 ```mermaid
 flowchart LR
     User([User])
-    Client[MCP Client<br/>test-client.ps1]
-    Entra[(Microsoft Entra ID)]
-    MCP[MCP Server<br/>ACI container]
-    APIM[Azure APIM<br/>apimmcppoc4352]
-    Backend[Backend API<br/>ACI container]
+    Client[MCP Client<br/>test-client.ps1<br/>or VS Code / Inspector]
+    Entra[(Microsoft Entra ID<br/>tenant af578b08...)]
+    MCP[MCP Server<br/>local: dotnet run<br/>localhost:5080/mcp]
+    APIM[Azure APIM<br/>apimmcppoc4352.azure-api.net<br/>validate-jwt + header rewrite]
+    Backend[Backend API .NET 8<br/>backend-mcp-poc...:8080<br/>reads x-backend-user-sub only]
 
-    User -->|device code| Client
-    Client -->|1 - get user token<br/>aud = MCP Server| Entra
-    Client -->|2 - Bearer user-token| MCP
-    MCP -->|3 - validate JWT| MCP
-    MCP -->|4 - client_credentials<br/>aud = api://serverAppId| Entra
-    MCP -->|5 - Bearer server-token<br/>+ x-user-sub, x-correlation-id| APIM
-    APIM -->|6 - validate JWT<br/>require azp = serverAppId<br/>delete Authorization| APIM
-    APIM -->|7 - x-backend-user-sub<br/>x-request-id| Backend
-    Backend -->|8 - Hello World + context| APIM
+    User -->|device code login| Client
+    Client -->|1. get user token<br/>aud = MCP Server app| Entra
+    Client -->|2. POST /mcp + Bearer user-token| MCP
+    MCP -->|3. JWT middleware validates<br/>aud / iss / sig / lifetime| MCP
+    MCP -->|4. client_credentials<br/>scope = api://serverAppId/.default| Entra
+    MCP -->|5. Bearer server-token<br/>+ x-user-sub<br/>+ x-correlation-id| APIM
+    APIM -->|6. require azp = serverAppId<br/>delete Authorization<br/>rename headers| APIM
+    APIM -->|7. x-backend-user-sub<br/>x-request-id<br/>NO bearer| Backend
+    Backend -->|8. Hello World + echoed context| APIM
     APIM --> MCP
     MCP --> Client
     Client --> User
@@ -252,65 +349,58 @@ For the full call-by-call sequence with all identifiers, see [SEQUENCE_DIAGRAM.m
 
 ## Application Flow
 
-1. **Device-code sign-in.** The PowerShell client requests a device code from Entra for scope `api://<serverAppId>/access_mcp`. The user opens `https://microsoft.com/devicelogin`, enters the code, and signs in. The client polls `/token` until it receives an access token whose `aud` is the MCP Server app.
-2. **Tool invocation.** The client `POST`s to `https://<mcpserver>/mcp/tools/hello` with `Authorization: Bearer <user-token>` and a fresh `x-correlation-id`.
-3. **Inbound JWT validation.** ASP.NET Core's JWT bearer middleware validates issuer, audience, signature (via OIDC JWKS), and lifetime. Mismatches return 401 with an RFC 9728 `WWW-Authenticate` header pointing back at Entra.
-4. **User claims extracted.** The server reads `oid` from the validated principal and generates a correlation ID.
-5. **Server-credential token acquired.** MSAL `AcquireTokenForClient` requests a new token for `api://<serverAppId>/.default`. This token has `azp = mcp-server-poc` and no user claims.
-6. **APIM call.** The server calls `GET https://apimmcppoc4352.azure-api.net/api/hello` with the server token and the `x-user-sub` / `x-correlation-id` headers.
-7. **APIM policy.** Validates the server token, requires `azp = serverAppId`, copies `x-user-sub → x-backend-user-sub`, copies `x-correlation-id → x-request-id`, and **deletes `Authorization`** before forwarding.
-8. **Backend response.** The backend reads only the trusted headers and returns `{ message, userSub, requestId, servedBy, timestamp }`.
-9. **Response propagation.** The body bubbles back unchanged through APIM and the MCP server to the client.
+The MCP Server runs locally on `http://localhost:5080/mcp` (started by [`start-mcp-local.ps1`](start-mcp-local.ps1)). APIM and the Backend remain deployed in Azure.
+
+1. **Device-code sign-in.** The PowerShell client requests a device code from Entra for scope `api://<serverAppId>/access_mcp`. The user opens `https://microsoft.com/devicelogin`, enters the code, and signs in. The client polls `/token` until it receives an access token whose `aud` is the **MCP Server** app and `scp` includes `access_mcp`.
+2. **Tool invocation (JSON-RPC 2.0).** The client `POST`s a JSON-RPC envelope to `http://localhost:5080/mcp` with `Authorization: Bearer <user-token>` and `Accept: application/json, text/event-stream`. The body is a standard MCP request such as `{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "hello", "arguments": {} } }`. The official `ModelContextProtocol.AspNetCore` SDK dispatches it to the `[McpServerTool]`-decorated method on [`HelloTool`](McpServer/Tools/HelloTool.cs).
+3. **Inbound JWT validation.** ASP.NET Core's JWT bearer middleware validates issuer, `aud ∈ { serverAppId, api://serverAppId }`, signature (via OIDC JWKS), and lifetime. Mismatches short-circuit with 401 + an RFC 9728 `WWW-Authenticate` header pointing at the right Entra authority and scope.
+4. **User claims extracted.** The tool reads `oid` from `HttpContext.User` (set by the validated principal) and generates a correlation ID. **The raw user token is never read again from this point on.**
+5. **Server-credential token acquired.** `IConfidentialClientApplication.AcquireTokenForClient(new[] { "api://<serverAppId>/.default" })` requests a new token from Entra using the server's client secret. The resulting token has `azp = serverAppId` and no user claims. MSAL caches and refreshes it automatically.
+6. **APIM call.** The server calls `GET https://apimmcppoc4352.azure-api.net/api/hello` with the new server token plus `x-user-sub: <oid>` and `x-correlation-id: <guid>` (also mirrored as `x-request-id`).
+7. **APIM policy ([apim-policy.xml](apim-policy.xml)).** Validates the server token via `validate-jwt`, requires `azp == serverAppId`, copies `x-user-sub → x-backend-user-sub`, copies `x-correlation-id → x-request-id`, and **deletes the `Authorization` header** before forwarding to the backend's HTTP origin.
+8. **Backend response.** The backend reads only the trusted headers and returns `{ message, userSub, requestId, servedBy, timestamp, environment }`.
+9. **Response propagation.** The JSON bubbles back unchanged through APIM and the MCP Server, where the SDK wraps it in a JSON-RPC `result.content[].text` block and returns it to the client.
 
 ---
 
 ## How to Use This Repo
 
-### Prerequisites
+**Prerequisites:** Azure subscription (Owner/Contributor on target RG), Entra ID rights to create app registrations and grant admin consent, PowerShell 7+, Azure CLI 2.60+, .NET 10 SDK, Node.js (for Inspector).
 
-- Azure subscription with Owner or Contributor on the target resource group
-- Permissions in Entra ID to create app registrations and grant admin consent
-- PowerShell 7+, Azure CLI 2.60+, .NET 8 SDK, Docker Desktop
+The six steps below take you from zero to a working end-to-end call.
 
-### Step 1 — Read the design first
+### Step 1 — Read the design
 
-| File | Read for |
+Skim these in order. Five minutes total.
+
+| File | Why |
 |---|---|
-| [spec.md](spec.md) | Why the design looks the way it does (security decisions SD-1…SD-4) |
-| [LOW_LEVEL_DESIGN.md](LOW_LEVEL_DESIGN.md) | Concrete component contracts and config |
+| [spec.md](spec.md) | The four security decisions (SD-1…SD-4) that shape the whole POC |
+| [LOW_LEVEL_DESIGN.md](LOW_LEVEL_DESIGN.md) | Component contracts and config keys |
 | [SEQUENCE_DIAGRAM.md](SEQUENCE_DIAGRAM.md) | The verified end-to-end flow with real identifiers |
 
-### Step 2 — Provision Azure infrastructure
+### Step 2 — Provision Azure infrastructure and configure APIM
 
-Run the Phase 1 deployment script. It creates the resource group, ACR, Key Vault, and APIM instance.
+**Why:** the MCP Server itself runs locally, but the **APIM gateway** and **Backend API** that it calls must live in Azure. APIM is the security boundary that validates the MCP Server's token, strips `Authorization`, and rewrites user-context headers (SD-3). Without these resources, there is nothing for the local MCP Server to call.
 
-```powershell
-./deploy-phase1.ps1
-```
+| Resource | Purpose in the POC |
+|---|---|
+| Resource group | Holds everything below (`el-apim-poc`) |
+| Azure Container Registry | Stores the Backend container image |
+| Key Vault | Reserved for production secret storage (not used at runtime in this POC) |
+| Azure API Management | Validates server token, enforces `azp == serverAppId`, rewrites headers, deletes `Authorization` |
+| Backend ACI | Receives APIM's request and echoes the user context |
 
-Outputs are captured in [PHASE1_EXECUTION_LOG.md](PHASE1_EXECUTION_LOG.md) and [PHASE1_SUMMARY.md](PHASE1_SUMMARY.md).
-
-### Step 3 — Configure Entra ID
-
-Create two app registrations (MCP Server resource, MCP Client public).
-
-You will need:
-- A custom scope `access_mcp` exposed by the server app
-- Admin consent granted on the client app for that scope
-- A client secret on the server app (used for client-credentials acquisition)
-- Tenant ID, MCP Server app ID, and MCP Client app ID — record these locally; they are referenced from [test-client.ps1](test-client.ps1) and the MCP Server environment variables
-
-### Step 4 — Build and deploy the backend
+Run:
 
 ```powershell
-./deploy-backend.ps1
+.\deploy-phase1.ps1     # RG + ACR + Key Vault + APIM
+.\deploy-backend.ps1    # builds Backend, pushes to ACR, deploys to ACI
 ```
 
-This builds [Backend/](Backend/), pushes to ACR, and deploys to ACI. Note the resulting container FQDN — APIM's backend URL must point at it.
+Then create the two **Entra ID app registrations** (MCP Server resource + MCP Client public) with the custom delegated scope `access_mcp`, admin-consent the client on the server scope, and add a client secret on the server app. Record `tenantId`, `serverAppId`, `clientAppId`.
 
-### Step 5 — Configure APIM
-
-Apply the policy that enforces server-token validation and header rewriting:
+Apply the APIM policy that enforces all of the above:
 
 ```powershell
 az rest --method PUT `
@@ -318,22 +408,144 @@ az rest --method PUT `
   --body `@apim-policy-jwt.json
 ```
 
-The XML form is [apim-policy.xml](apim-policy.xml); the deployment payload is [apim-policy-jwt.json](apim-policy-jwt.json).
+The human-readable XML is in [apim-policy.xml](apim-policy.xml); the deployable payload is [apim-policy-jwt.json](apim-policy-jwt.json).
 
-### Step 6 — Build and deploy the MCP Server
+#### Why two app registrations?
 
-Build the [McpServer/](McpServer/) image, push to ACR, and deploy to ACI with environment variables for `AzureAd:TenantId`, `AzureAd:ServerAppId`, `AzureAd:ServerAppSecret`, and `Apim:GatewayUrl`. (The original deployment commands are recorded in [PHASE1_EXECUTION_LOG.md](PHASE1_EXECUTION_LOG.md).)
+OAuth requires the **resource being protected** and the **caller** to be distinct identities — a single app cannot be both, and Entra refuses to mint a token where `aud == azp == same app`. So this POC creates two:
 
-### Step 7 — Test end-to-end
+| App registration | Role | Has secret? | Used by |
+|---|---|---|---|
+| **`mcp-server-poc`** | Resource server *and* confidential client. Owns the API surface, exposes the `access_mcp` scope, validates incoming user tokens (`aud == this`), and uses its own secret to mint a server token for APIM. | ✅ yes (the `local-dev` secret in Step 4) | `McpServer` process |
+| **`mcp-client-poc`** | Public client. Drives the interactive sign-in (device code → user JWT). Cannot hold a secret because it runs on user machines (terminal, VS Code, Inspector). | ❌ no | `get-token.ps1`, `test-client.ps1`, MCP Inspector, VS Code |
+
+The link between them is a one-time **admin-consent grant**: `mcp-client-poc` is granted the delegated permission `mcp-server-poc/access_mcp`. After that, any user signing in through the client app gets a token with `aud=mcp-server-poc`, `azp=mcp-client-poc`, `scp=access_mcp` — which is exactly what the MCP Server validates in Step 4.
+
+### Step 3 — Get a user bearer token
+
+**Why:** the MCP Server is OAuth-protected (SD-1). The client must present a token whose `aud` is the MCP Server app and whose `scp` includes `access_mcp`. Without a valid token the server returns **401 + RFC 9728 `WWW-Authenticate`**.
+
+**How:** [`get-token.ps1`](get-token.ps1) runs Entra's **device-code flow** — it prints a code, you sign in at `https://microsoft.com/devicelogin`, and the script copies the resulting JWT to your clipboard.
 
 ```powershell
-./test-client.ps1
+.\get-token.ps1
 ```
 
-You should see:
-- A device-code prompt to sign in
-- A decoded JWT line showing `aud=<serverAppId>` and `scp=access_mcp`
-- A 200 response from the MCP Server containing the backend's Hello World payload with your `oid` echoed in `userSub`
+Tokens last ~60 minutes; re-run when you see 401s. The token is the only proof that *you* (a real user) initiated the call — everything downstream is the MCP Server acting on its own behalf.
+
+### Step 4 — Run the MCP Server locally
+
+**Why local:** the MCP Server is the one component you actively iterate on. Running it as `dotnet run` lets you set breakpoints in [`HelloTool.HelloAsync`](McpServer/Tools/HelloTool.cs), see live JWT validation logs, and rebuild instantly. APIM and the Backend stay in the cloud.
+
+**One-time secret setup.** The MCP Server is a confidential client and needs its own credential to call APIM. Mint a dedicated `local-dev` secret (don't reuse any production secret):
+
+```powershell
+az ad app credential reset --id <serverAppId> --append --display-name "local-dev" --years 1 --query password -o tsv
+[Environment]::SetEnvironmentVariable('MCP_LOCAL_SECRET','<paste>','User')
+```
+
+`--append` is critical — it adds a credential rather than rotating existing ones.
+
+**Start the server:**
+
+```powershell
+.\start-mcp-local.ps1
+```
+
+[`start-mcp-local.ps1`](start-mcp-local.ps1) reads `$env:MCP_LOCAL_SECRET`, sets the `AzureAd__*` / `Apim__*` env vars, frees TCP 5080 if needed, and runs `dotnet run`. The server listens on `http://localhost:5080/mcp`. Stop it with `Ctrl+C` or `.\stop-mcp-local.ps1` from another window.
+
+**About [`.vscode/mcp.json`](.vscode/mcp.json):** this file tells **VS Code's built-in MCP client** how to reach the local server. It declares one server (`apim-poc-mcp`) at `http://localhost:5080/mcp` and one prompted input (`mcp-access-token`) which VS Code asks for when you start the server:
+
+```jsonc
+{
+  "inputs": [
+    { "id": "mcp-access-token", "type": "promptString", "password": true,
+      "description": "Paste the access token from get-token.ps1" }
+  ],
+  "servers": {
+    "apim-poc-mcp": {
+      "type": "http",
+      "url": "http://localhost:5080/mcp",
+      "headers": { "Authorization": "Bearer ${input:mcp-access-token}" }
+    }
+  }
+}
+```
+
+To use it: open this repo in VS Code → Command Palette → **MCP: List Servers** → `apim-poc-mcp` → **Start Server** → paste the token from Step 3. The `hello` tool then becomes available in Copilot Chat (Agent mode → Tools picker).
+
+### Step 5 — Connect MCP Inspector
+
+[MCP Inspector](https://github.com/modelcontextprotocol/inspector) is the official browser-based debugger. Use it to see every JSON-RPC frame and manually drive `tools/list` / `tools/call`.
+
+1. **Get a token with the `Bearer ` prefix already attached:**
+
+   ```powershell
+   .\get-token.ps1
+   Set-Clipboard -Value ("Bearer " + (Get-Clipboard))
+   ```
+
+2. **Launch the Inspector:**
+
+   ```powershell
+   npx --yes @modelcontextprotocol/inspector@latest
+   ```
+
+   It opens `http://localhost:6274`.
+
+3. **In the left panel, set:**
+
+   | Field | Value |
+   |---|---|
+   | Transport Type | **Streamable HTTP** |
+   | URL | `http://localhost:5080/mcp` |
+
+4. **Expand 🔐 Authentication → Custom Headers:**
+
+   | Field | Value |
+   |---|---|
+   | Header Name | `Authorization` |
+   | Header Value | *paste — already includes `Bearer `* |
+
+   Click **Save**, then **Connect**.
+
+5. **Click List Tools → `hello` → Run Tool.** The History pane shows the full `initialize` → `tools/list` → `tools/call` exchange and the backend's Hello World JSON.
+
+Common failures:
+
+| Symptom | Cause |
+|---|---|
+| 404 | URL missing `/mcp` |
+| 401 | Token expired, missing `Bearer ` prefix, or wrong audience — check server log for `IDX102xx` |
+| Connection refused | `start-mcp-local.ps1` not running |
+
+### Step 6 — Stitch it together (end-to-end test)
+
+Two terminals:
+
+```powershell
+# Terminal 1 — keep running
+.\start-mcp-local.ps1
+```
+
+```powershell
+# Terminal 2 — runs the full chain
+.\test-client.ps1
+```
+
+[`test-client.ps1`](test-client.ps1) does device-code login, prints the decoded JWT (`aud`, `iss`, `oid`, `scp`), calls `tools/list` to verify discovery, then calls `tools/call hello`. Expected response:
+
+```json
+{
+  "message": "Hello World",
+  "userSub":  "3c6c400f-d2ea-4c5a-8d41-740092de411d",
+  "requestId": "<guid>",
+  "servedBy": "backend-container",
+  "timestamp": "2026-04-30T..."
+}
+```
+
+The flow that just executed: **your token validated locally → discarded → server minted a new client-credentials token → APIM validated `azp` + stripped `Authorization` → Backend received only `x-backend-user-sub` + `x-request-id` → response bubbled back**. That is the entire POC.
 
 ---
 
@@ -380,7 +592,8 @@ Expected response shape:
 | Phase 1 summary | [PHASE1_SUMMARY.md](PHASE1_SUMMARY.md) | Resource inventory after Phase 1 |
 | Sequence diagram | [SEQUENCE_DIAGRAM.md](SEQUENCE_DIAGRAM.md) | End-to-end Mermaid sequence with verified identifiers |
 | MCP Server source | [McpServer/](McpServer/) | .NET 8 MCP-style server: validates user JWT, acquires server token, calls APIM |
-| MCP Server entry point | [McpServer/Program.cs](McpServer/Program.cs) | JWT bearer setup, MSAL confidential client, `/mcp/tools/hello` handler |
+| MCP Server entry point | [McpServer/Program.cs](McpServer/Program.cs) | JWT bearer setup, MSAL confidential client, `AddMcpServer().WithHttpTransport().WithToolsFromAssembly()`, `MapMcp("/mcp")` |
+| MCP tool implementation | [McpServer/Tools/HelloTool.cs](McpServer/Tools/HelloTool.cs) | `[McpServerToolType]` class with the `hello` tool that mints the server token and calls APIM |
 | MCP Server image | [McpServer/Dockerfile](McpServer/Dockerfile) | Multi-stage build for the MCP Server container |
 | Backend source | [Backend/](Backend/) | .NET 8 minimal API behind APIM |
 | Backend controller | [Backend/Controllers/HelloController.cs](Backend/Controllers/HelloController.cs) | Reads `x-backend-user-sub` / `x-request-id`, returns Hello World JSON |
@@ -389,7 +602,11 @@ Expected response shape:
 | APIM policy (deployable) | [apim-policy-jwt.json](apim-policy-jwt.json) | Full policy with `validate-jwt` + `azp` enforcement + `Authorization` strip — this is what is deployed |
 | Phase 1 deploy script | [deploy-phase1.ps1](deploy-phase1.ps1) | Provisions RG, ACR, Key Vault, APIM |
 | Backend deploy script | [deploy-backend.ps1](deploy-backend.ps1) | Builds, pushes, and deploys the backend container to ACI |
-| End-to-end test client | [test-client.ps1](test-client.ps1) | Device-code login → calls MCP Server → prints decoded token + response |
+| Local server start | [start-mcp-local.ps1](start-mcp-local.ps1) | Sets env vars and runs the MCP Server on `http://localhost:5080/mcp` (reads `$env:MCP_LOCAL_SECRET`) |
+| Local server stop | [stop-mcp-local.ps1](stop-mcp-local.ps1) | Force-stops whatever is listening on TCP 5080 |
+| Token helper | [get-token.ps1](get-token.ps1) | Device-code login → copies the access token to clipboard |
+| End-to-end test client | [test-client.ps1](test-client.ps1) | Device-code login → calls MCP Server (`$env:MCP_URL` selects local vs deployed) → prints decoded token + response |
+| VS Code MCP config | [.vscode/mcp.json](.vscode/mcp.json) | Lets VS Code's built-in MCP client connect to the deployed server with a pasted bearer token |
 
 ---
 
@@ -397,12 +614,49 @@ Expected response shape:
 
 The POC focuses on the auth pattern. Before going to production, also add:
 
-- Move the MCP Server client secret out of env vars into Key Vault + managed identity (or use workload identity federation).
+**Hosting & secrets**
+- Host the MCP Server in Azure (Container Apps / AKS) instead of `dotnet run`, with the client secret stored in Key Vault and accessed via managed identity (or replace the secret with a federated credential).
 - Put the backend behind a private endpoint or VNet-integrated ACA; do not expose the container IP publicly.
-- Replace ACI with Azure Container Apps or AKS for autoscaling, revisions, and managed certs.
+- Use Azure Container Apps or AKS for autoscaling, revisions, and managed certs.
+- Rotate and store the server client secret with automated lifecycle management.
+- Switch every hop to HTTPS.
+
+**Per-user authorization (the user JWT is consumed at the MCP Server — these checks must replace it downstream)**
+
+The user JWT is validated and discarded at the MCP Server (SD-2). Three enforcement layers carry authorization the rest of the way:
+
+```
+                       ┌────── Layer 1: MCP Server ──────┐
+User JWT ─────────────►│ aud check, scp check,            │
+(scp=access_mcp,       │ tool authz, RESOURCE authz,      │
+ oid=user)             │ build x-user-sub from JWT.oid    │
+                       │ Mint server token                │
+                       └─────────────┬────────────────────┘
+                                     │ Bearer <server token> + x-user-sub + x-correlation-id
+                                     ▼
+                       ┌────── Layer 2: APIM ─────────────┐
+                       │ azp check, strip Authorization,  │
+                       │ rename x-user-sub → x-backend-…  │
+                       │ rate-limit by user header        │
+                       └─────────────┬────────────────────┘
+                                     │ (no Authorization)  + x-backend-user-sub + x-request-id
+                                     ▼
+                       ┌────── Layer 3: Backend ──────────┐
+                       │ Re-check ACL for x-backend-user- │
+                       │ sub. Filter result set by user.  │
+                       └──────────────────────────────────┘
+```
+
+- **Tool-level authz in the MCP Server.** In every tool, read claims from `HttpContext.User` and enforce required `scp` / `roles` / `groups` *before* doing any work.
+- **Resource-level authz in the MCP Server.** Bind every tool argument that names a resource (userId, tenantId, orderId, …) to a claim from the validated JWT. Never accept a caller-supplied identity through tool arguments.
+- **Defense in depth at the Backend.** Treat `x-backend-user-sub` as identity input only — re-check the user against the Backend's own ACL/permission store and filter result sets by that user. Do not assume the MCP Server already filtered correctly.
+- **Lock the Backend's network.** Restrict ingress to APIM only (private endpoint, NSG rules on APIM outbound IPs, or APIM mTLS). Headers are forgeable by anyone who can reach the container directly.
+- **User-aware throttling at APIM.** Use `rate-limit-by-key` / `quota-by-key` keyed off `x-backend-user-sub`, not the bearer token (the bearer is the same for every user).
+- **Audit logging.** Log `oid`, tool name, arguments, and decision (allow/deny) at the MCP Server; log `x-backend-user-sub` + `x-request-id` + resource accessed at the Backend. Correlate via `x-request-id` end to end.
+- **Decide on SD-4 OBO** if the Backend ever needs to act *as the user* against another OAuth-protected resource (e.g., Microsoft Graph). App-only tokens cannot read user-specific data from such resources.
+
+**Observability**
 - Add Application Insights / OpenTelemetry across all three tiers and propagate `x-correlation-id` end-to-end.
-- Decide on the SD-4 OBO path if the backend ever needs **user-delegated** authorization rather than server-app authorization with user context.
-- Rotate and store the server client secret with automated lifecycle management; consider replacing the secret with a federated credential.
 - Add rate-limiting and quota policies on the APIM operation.
 
 ---

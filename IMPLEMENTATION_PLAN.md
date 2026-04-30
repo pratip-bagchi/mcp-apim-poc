@@ -1,9 +1,48 @@
 # Implementation Plan: MCP Client → MCP Server → APIM POC
 
-**Version:** 1.0  
-**Date:** 2026-04-29  
+**Version:** 1.1 (as-built)  
+**Date:** 2026-04-30  
 **Based on:** LOW_LEVEL_DESIGN.md & PROJECT_PLAN.md  
-**Status:** Ready for Implementation
+**Status:** ✅ Implementation complete — see [README.md](README.md) for the source of truth
+
+---
+
+## 0. As-Built Status (April 2026)
+
+The POC has been built end-to-end. The detailed step-by-step instructions below were the original plan; the reality the team actually shipped diverges in several places. **Use this section as the cheat sheet; refer to the per-phase steps below only when you need historical context or want to redo a step from scratch.**
+
+### What was actually deployed
+
+| Resource | Plan | As-built |
+|---|---|---|
+| Resource group | `rg-mcp-poc` | `el-apim-poc` |
+| Backend host | App Service `app-mcp-backend` | **Azure Container Instance** `backend-container` at `backend-mcp-poc.eastus.azurecontainer.io:8080` |
+| MCP Server host | Container Instance `mcpserver-container` | **Local `dotnet run`** on `http://localhost:5080/mcp` (ACI deployment was retired) |
+| MCP Server runtime | .NET 8 | **.NET 10** with `ModelContextProtocol.AspNetCore` SDK |
+| MCP wire protocol | Custom MCP HTTP | **JSON-RPC 2.0 over Streamable HTTP** at `POST /mcp` |
+| MCP Client | C# console / web | **PowerShell test client** ([test-client.ps1](test-client.ps1)) using device-code flow |
+| APIM | `apim-mcp-poc` | `apimmcppoc4352.azure-api.net` |
+| Container Registry | `mcppocacr` | `mcppocacr.azurecr.io` (kept) |
+| Key Vault | One Key Vault | Two (`kvmcppoc9583`, `kvmcppoc9774`) — both have public network access **disabled** |
+| MCP Server secret | Key Vault | `local-dev` credential on the MCP Server app registration (added with `az ad app credential reset --append`); read at runtime from `$env:MCP_LOCAL_SECRET` |
+
+### How to reproduce today
+
+The original phased plan below is preserved for reference, but the fastest path to a working environment is:
+
+1. **Cloud resources:** [`deploy-phase1.ps1`](deploy-phase1.ps1) provisions the resource group, ACR, Key Vault, and APIM.
+2. **Backend:** [`deploy-backend.ps1`](deploy-backend.ps1) builds and deploys the backend container to ACI.
+3. **APIM policy:** apply [`apim-policy-jwt.json`](apim-policy-jwt.json) to the API (see Step 6 in [README.md](README.md#step-5--configure-apim)).
+4. **Entra ID app registrations:** create the MCP Server resource app + MCP Client public app + `access_mcp` scope (see [README.md → Step 3](README.md#step-3--configure-entra-id) and the Phase 1.2 steps below).
+5. **MCP Server secret for local dev:**
+   ```powershell
+   az ad app credential reset --id <serverAppId> --append --display-name "local-dev" --years 1 --query password -o tsv
+   [Environment]::SetEnvironmentVariable('MCP_LOCAL_SECRET','<paste>','User')
+   ```
+6. **Run MCP Server locally:** [`start-mcp-local.ps1`](start-mcp-local.ps1).
+7. **Test:** [`test-client.ps1`](test-client.ps1).
+
+**Where the steps below say "deploy MCP Server to Azure":** skip those steps. The MCP Server now runs locally; production hosting is listed as future work in the README's hardening checklist.
 
 ---
 

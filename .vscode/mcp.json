@@ -1,0 +1,19 @@
+{
+  "inputs": [
+    {
+      "id": "mcp-access-token",
+      "type": "promptString",
+      "description": "Paste the access token acquired by test-client.ps1 (audience = MCP Server app ID, scope = access_mcp). Tokens expire after ~1 hour.",
+      "password": true
+    }
+  ],
+  "servers": {
+    "apim-poc-mcp": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer ${input:mcp-access-token}"
+      }
+    }
+  }
+}

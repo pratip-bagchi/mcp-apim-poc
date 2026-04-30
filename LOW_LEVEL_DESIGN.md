@@ -1,9 +1,24 @@
 # Low-Level Design Document: MCP Client → MCP Server → APIM POC
 
-**Version:** 1.0  
-**Date:** 2026-04-29  
-**Based on Spec:** v0.1 (2026-04-06)  
-**Status:** Design / Ready for Implementation
+**Version:** 1.1 (as-built)  
+**Date:** 2026-04-30  
+**Based on Spec:** v0.2 (as-built)  
+**Status:** ✅ Implemented — see [README.md](README.md) and [SEQUENCE_DIAGRAM.md](SEQUENCE_DIAGRAM.md) for the verified flow
+
+---
+
+## 0. As-Built Update (April 2026)
+
+This document describes the **design intent**. The POC has been implemented; what was actually built:
+
+- **MCP Server runs locally** (`dotnet run` on `http://localhost:5080/mcp`) using the official [`ModelContextProtocol.AspNetCore`](https://www.nuget.org/packages/ModelContextProtocol.AspNetCore) SDK on .NET 10. The ACI deployment of the MCP Server was retired in favor of the local-development workflow described in [README.md → Local Development](README.md#local-development).
+- **Backend runs in Azure** as `backend-container` (ACI) at `backend-mcp-poc.eastus.azurecontainer.io:8080`, behind APIM `apimmcppoc4352.azure-api.net`. Resource group is `el-apim-poc` (not `rg-mcp-poc` as proposed below).
+- **MCP wire protocol** is JSON-RPC 2.0 over Streamable HTTP at `POST /mcp`, with the SDK handling `initialize` / `tools/list` / `tools/call` automatically. The illustrative "GET /resource" pseudocode below predates the JSON-RPC choice but the security pattern is identical.
+- **Client auth is device-code** (`test-client.ps1` and `get-token.ps1`), not Authorization Code + PKCE. Both flows produce a user-delegated token with the same `aud`/`scp` shape.
+- **MCP Server credential** is a confidential-client secret accessed at runtime via `IConfidentialClientApplication.AcquireTokenForClient("api://<serverAppId>/.default")`. For local dev, the secret is provisioned with `az ad app credential reset --append --display-name "local-dev"` and read from `$env:MCP_LOCAL_SECRET`.
+- All **JWT validation, header rewriting, and `Authorization` stripping** described below is implemented exactly as designed in [`McpServer/Program.cs`](McpServer/Program.cs), [`McpServer/Tools/HelloTool.cs`](McpServer/Tools/HelloTool.cs), and [`apim-policy.xml`](apim-policy.xml).
+
+Where the document below mentions resource group `rg-mcp-poc`, App Service hosting, or a deployed MCP Server, treat that as **historical design intent** — the README is the source of truth for the running system.
 
 ---
 

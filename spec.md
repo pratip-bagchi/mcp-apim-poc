@@ -1,8 +1,27 @@
 # Spec: POC — MCP Client → MCP Server → APIM “Hello World” API
-**Version:** 0.1  
-**Status:** Draft / POC  
+**Version:** 0.2 (as-built)  
+**Status:** ✅ Implemented and verified end-to-end  
 **Owner:** Cloud & AI Architecture  
-**Last Updated:** 2026-04-06
+**Last Updated:** 2026-04-30
+
+---
+
+## 0. As-Built Status (April 2026)
+
+This spec was authored in April 2026 to drive the POC. The POC has since been built and verified end-to-end. Differences between the original design intent and the as-built system:
+
+| Topic | Spec intent | As-built |
+|---|---|---|
+| MCP Server hosting | Public HTTP service on Azure | **Local `dotnet run`** on `http://localhost:5080/mcp` (the original ACI deployment was retired — see [README.md](README.md#local-development)) |
+| Backend hosting | HTTP service behind APIM | Azure Container Instance `backend-mcp-poc.eastus.azurecontainer.io` (kept) |
+| APIM | Developer-tier APIM | `apimmcppoc4352.azure-api.net` (kept) |
+| Resource group | `rg-mcp-poc` (proposed) | `el-apim-poc` (actual) |
+| MCP Server runtime | .NET (unspecified) | **.NET 10**, ASP.NET Core, official `ModelContextProtocol.AspNetCore` SDK |
+| MCP wire protocol | "MCP-compliant HTTP" | **JSON-RPC 2.0 over Streamable HTTP** at `POST /mcp` |
+| Client auth | Authorization Code + PKCE | **Device-code flow** (PowerShell test client; works in headless and CI) |
+| MCP Server credential | Client credentials or managed identity | Confidential client (MSAL `IConfidentialClientApplication` with client secret); secret stored as `MCP_LOCAL_SECRET` env var (added via `az ad app credential reset --append`) |
+
+All **normative security decisions (SD-1 through SD-4) below are honored as written.** The as-built path uses Pattern A (validated user token at MCP Server + server credential to APIM + explicit user-context headers).
 
 ---
 
